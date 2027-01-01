@@ -234,6 +234,7 @@ export type ZeroLayerEnableGuard_ACU = (current: ZeroLayerEnvelope_ACU) => boole
 
 export type ZeroLayerErrorCode_ACU = 'chat-unavailable' | 'carrier-unavailable'
   | 'scope-changed' | 'source-changed' | 'corrupt-data' | 'unsupported-version'
+  | 'chronicle-failed' | 'invalid-query' | 'hybrid-mode-required' | 'chronicle-not-found' | 'participant-column-missing'
   | 'revision-conflict' | 'invalid-transition' | 'mode-disabled'
   | 'pending-turn' | 'persist-failed' | 'persist-unknown' | 'effects-pending' | 'migration-conflict'
   | 'history-unavailable' | 'host-cold-swipes';

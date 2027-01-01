@@ -50,6 +50,8 @@ export const HYBRID_INDEX_CODE_COLUMN_ALIASES_ACU = [
   '编号',
 ] as const;
 
+const PARTICIPANT_COLUMNS_ACU = ['参与人'] as const;
+
 export const HYBRID_KEY_DIALOGUE_COLUMN_ALIASES_ACU = [
   '重要对话',
   '关键对话',
@@ -155,6 +157,23 @@ function resolveColumnIndex_ACU(
     }
   }
   return fallbackIndex;
+}
+
+/** 公开纪要读写共用表头定位，缺列不猜测物理位置。 */
+export function resolveChronicleColumns_ACU(header: unknown[]) {
+  return {
+    indexCode: resolveColumnIndex_ACU(header, HYBRID_INDEX_CODE_COLUMN_ALIASES_ACU, -1),
+    timeSpan: resolveColumnIndex_ACU(header, HYBRID_TIME_SPAN_COLUMN_ALIASES_ACU, -1),
+    summary: resolveColumnIndex_ACU(header, HYBRID_SUMMARY_COLUMN_ALIASES_ACU, -1),
+    chronicleText: resolveColumnIndex_ACU(header, HYBRID_CHRONICLE_COLUMN_ALIASES_ACU, -1),
+    participants: resolveColumnIndex_ACU(header, PARTICIPANT_COLUMNS_ACU, -1),
+    recallTags: resolveRecallTagColumnIndex_ACU(header),
+  };
+}
+
+export function parseChronicleParticipants_ACU(value: unknown): string[] {
+  if (typeof value !== 'string') return [];
+  return [...new Set(value.split(/[、，,]/u).map(name => name.trim()).filter(Boolean))];
 }
 
 function resolveRecallTagColumnIndex_ACU(headerRow: unknown[]): number {

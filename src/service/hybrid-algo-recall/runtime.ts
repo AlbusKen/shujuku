@@ -144,6 +144,7 @@ export interface RunHybridAlgoNormalModeRecallResult_ACU {
 }
 
 export interface BuildZeroLayerHybridAlgoRecallInjectionInput_ACU {
+  secondary?: { contextTurnCount: number; entities?: readonly string[] };
   tableData: TableDataObject_ACU | Record<string, any> | null | undefined;
   history?: readonly Record<string, unknown>[];
   currentInput: string;
@@ -430,12 +431,14 @@ function normalizePlanToConfig_ACU(
 /** 普通模式和零层逻辑历史均只取剧情输出，用户输入独立传给查询。 */
 export function extractRecentTurnsForHybridAlgoRecall_ACU(
   messages: readonly Record<string, unknown>[] | null | undefined,
+  contextTurnCount?: number,
 ): HybridAlgoQueryTurn_ACU[] {
-  return extractStoryContext_ACU(messages ?? [], settings_ACU.plotSettings ?? {})
+  const settings = settings_ACU.plotSettings ?? {};
+  return extractStoryContext_ACU(messages ?? [], contextTurnCount === undefined ? settings : { ...settings, contextTurnCount })
     .map(text => ({ role: 'assistant', text }));
 }
 
-function findChronicleSheetInTableData_ACU(
+export function findChronicleSheetInTableData_ACU(
   tableData: TableDataObject_ACU | Record<string, any> | null | undefined,
 ): Sheet_ACU | null {
   if (!tableData || typeof tableData !== 'object') return null;
@@ -872,18 +875,21 @@ export function buildZeroLayerHybridAlgoRecallInjection_ACU(
   }
 
   const currentInput = String(input.currentInput ?? '').trim();
-  const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(input.history);
+  const recentTurns = extractRecentTurnsForHybridAlgoRecall_ACU(input.history, input.secondary?.contextTurnCount);
 
   const recallResult = runHybridAlgoRecall_ACU({
+    entities: input.secondary?.entities,
     tableData: input.tableData,
     currentInput,
     recentTurns,
     config: normalizePlanToConfig_ACU(effectivePlan),
   });
 
-  setLastHybridAlgoRecallDiagnostic_ACU(
-    buildDiagnosticFromResult_ACU('zero-layer', recallResult, undefined, currentInput),
-  );
+  if (!input.secondary) {
+    setLastHybridAlgoRecallDiagnostic_ACU(
+      buildDiagnosticFromResult_ACU('zero-layer', recallResult, undefined, currentInput),
+    );
+  }
 
   const emptyResult = (): ZeroLayerHybridAlgoRecallInjection_ACU => ({
     prompts: [],

@@ -13,6 +13,7 @@ import type {
 } from './types';
 
 export interface BuildHybridAlgoQueryInput_ACU {
+  entities?: readonly string[];
   currentInput: string;
   recentTurns?: HybridAlgoQueryTurn_ACU[];
   locationHint?: string;
@@ -103,6 +104,10 @@ export function buildHybridAlgoQuery_ACU(
   for (const match of curEntities) {
     mergeWeightMax_ACU(entityWeights, match.entityId, 1.0);
   }
+  for (const name of input.entities ?? []) {
+    const entityId = pool.aliasToEntityId.get(normalizeSurface_ACU(name));
+    if (entityId) mergeWeightMax_ACU(entityWeights, entityId, 1.0);
+  }
   for (const [conceptId, hits] of curConcepts) {
     const weight = Math.min(1.15, 1.0 + 0.08 * Math.max(0, hits - 1));
     mergeWeightMax_ACU(conceptWeights, conceptId, weight);
@@ -114,12 +119,12 @@ export function buildHybridAlgoQuery_ACU(
   // 2. 本轮信号仅用于场景提示与查询意图判定。
   const hasCoreferenceCue = detectCoreferenceCue_ACU(currentInput, curTokens.length);
   const hasTemporalRetrospectiveCue = TEMPORAL_RETROSPECTIVE_CUE_REGEX.test(currentInput);
-  const hasDirectSignal = curEntities.length > 0 || curConcepts.size > 0 || hasCoreferenceCue;
+  const hasDirectSignal = entityWeights.size > 0 || curConcepts.size > 0 || hasCoreferenceCue;
   const isLowInformationChitchat = !hasDirectSignal && curTokens.length <= 2;
 
   // 3. 前文剧情按轮次衰减。
   if (recentTurns.length > 0) {
-    const pureCoreferenceBoost = hasCoreferenceCue && curEntities.length === 0;
+    const pureCoreferenceBoost = hasCoreferenceCue && entityWeights.size === 0;
     const latestWeight = pureCoreferenceBoost ? 0.78 : 0.45;
     const previousWeight = pureCoreferenceBoost ? 0.48 : 0.25;
 
