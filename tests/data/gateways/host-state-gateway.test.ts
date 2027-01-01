@@ -234,20 +234,10 @@ describe('零层主 API 请求转发', () => {
   });
 
   it('捕获的最终请求原样经 pristineFetch 转发到酒馆主 API，成功与失败均不放行酒馆原请求', async () => {
-    const encoder = new TextEncoder();
-    const makeSseResponse = (text: string) => new Response(new ReadableStream({
-      start(controller) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`));
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`));
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-        controller.close();
-      },
-    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
-
     const forwardedCalls: Array<{ input: unknown; init: any }> = [];
     const originalFetch = vi.fn(async (input: unknown, init?: any) => {
       forwardedCalls.push({ input, init });
-      return makeSseResponse('主 API 正文');
+      return Response.json({ choices: [{ message: { content: '主 API 正文' }, finish_reason: 'stop' }] });
     });
     mockTopLevelWindow.fetch = originalFetch;
     mockTopLevelWindow.location = { href: 'https://tavern.invalid/', origin: 'https://tavern.invalid' };
@@ -297,7 +287,7 @@ describe('零层主 API 请求转发', () => {
       chat_completion_source: 'custom',
       custom_url: 'https://host-main.invalid/v1',
       type: 'quiet',
-      stream: true,
+      stream: false,
       max_tokens: 512,
       temperature: 0.8,
       custom_extension_flag: 'keep-me',

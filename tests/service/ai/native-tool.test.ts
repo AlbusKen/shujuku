@@ -12,6 +12,7 @@ import {
   nativeToolCallsToProtocolJson_ACU,
   nativeToolExchange_ACU,
   projectNativeToolHistoryToText_ACU,
+  chatBodyFromJson_ACU,
   readFetchChatTurn_ACU,
   withJsonTailPrefill_ACU,
 } from '../../../src/service/ai/native-tool';
@@ -204,19 +205,6 @@ describe('readFetchChatTurn_ACU SSE 事件解析', () => {
     expect(anthropicArr.turn.content).toBe('正文');
   });
 
-  it('假流式 allowCleanEofWithContent=true：省略 [DONE]/finish_reason 的正常 EOF 且有正文时通过，空正文仍拒绝', async () => {
-    const cleanEof = `data: ${event('第一段')}\n\ndata: ${event('第二段')}\n\n`;
-    const parsed = await readFetchChatTurn_ACU(streamOf([cleanEof]), true, null, true, undefined, {
-      allowCleanEofWithContent: true,
-    });
-    expect(parsed.turn.content).toBe('第一段第二段');
-
-    const emptyEof = `data: ${event('   ')}\n\n`;
-    await expect(readFetchChatTurn_ACU(streamOf([emptyEof]), true, null, true, undefined, {
-      allowCleanEofWithContent: true,
-    })).rejects.toThrow('完整终态前结束');
-  });
-
   it('中间分片的空/未指定 finish_reason 与无害 ping/keep-alive 心跳不误报错', async () => {
     const raw = [
       ': OPENROUTER PROCESSING\n\n',
@@ -265,10 +253,49 @@ describe('readFetchChatTurn_ACU SSE 事件解析', () => {
       JSON.stringify({ choices: [{ message: { role: 'assistant', content: '降级非流式正文' }, finish_reason: 'stop' }] }),
       { status: 200, headers: {} },
     );
-    const parsed = await readFetchChatTurn_ACU(rawJsonResp, true, null, true, undefined, {
-      allowCleanEofWithContent: true,
-    });
+    const parsed = await readFetchChatTurn_ACU(rawJsonResp, true, null, true);
     expect(parsed.turn.content).toBe('降级非流式正文');
+  });
+
+  describe('零层非流式正文：工具调用不代替正文，也不阻断正文', () => {
+    const toolOnly = '模型只返回了工具调用，没有正文，未确认正文。';
+    const call = { index: 0, id: 'c1', function: { name: 'read', arguments: '{}' } };
+    const use = { type: 'tool_use', id: 'c1', name: 'read', input: {} };
+    const fn = { type: 'function_call', name: 'read', arguments: '{}' };
+    const gemini = { functionCall: { name: 'read', args: {} } };
+
+    it.each([
+      ['OpenAI', (content: string) => ({ choices: [{ message: { content, tool_calls: [call] }, finish_reason: 'tool_calls' }] })],
+      ['OpenAI 空占位', (content: string) => ({ choices: [{ message: { content, tool_calls: [{}] }, finish_reason: 'stop' }] })],
+      ['Anthropic', (text: string) => ({ content: [use, { type: 'text', text }], stop_reason: 'tool_use' })],
+      ['Anthropic 空占位', (text: string) => ({ content: [{ type: 'tool_use' }, { type: 'text', text }], stop_reason: 'end_turn' })],
+      ['Responses', (text: string) => ({ status: 'completed', output: [fn, { type: 'message', content: [{ type: 'output_text', text }] }] })],
+      ['Responses 空占位', (text: string) => ({ status: 'completed', output: [{ type: 'function_call' }, { type: 'message', content: [{ type: 'output_text', text }] }] })],
+      ['Gemini', (text: string) => ({ candidates: [{ content: { parts: [gemini, { thought: true, text: '思考' }, { text }] }, finishReason: 'STOP' }] })],
+      ['Gemini 空占位', (text: string) => ({ candidates: [{ content: { parts: [{ functionCall: {} }, { text }] }, finishReason: 'STOP' }] })],
+    ] as const)('%s JSON：只确认非空正文', (_name, packet) => {
+      expect(chatBodyFromJson_ACU(packet('正文'))).toBe('正文');
+      expect(() => chatBodyFromJson_ACU(packet('  '))).toThrow(toolOnly);
+    });
+
+    it('JSON 数组：只有工具终态标记也要检查正文', () => {
+      const end = { choices: [{ finish_reason: 'tool_calls' }] };
+      expect(chatBodyFromJson_ACU([{ choices: [{ message: { content: '正文' } }] }, end])).toBe('正文');
+      expect(() => chatBodyFromJson_ACU([end])).toThrow(toolOnly);
+      expect(() => chatBodyFromJson_ACU({ stop_reason: 'tool_use' })).toThrow(toolOnly);
+    });
+
+    it('附带工具也不能放行异常终态', () => {
+      const json = { choices: [{ message: { content: '半截', tool_calls: [call] }, finish_reason: 'length' }] };
+      expect(() => chatBodyFromJson_ACU(json)).toThrow('finish_reason=length');
+    });
+
+    it('其他严格读取仍拒绝工具，普通工具读取仍保留调用', async () => {
+      const json = { choices: [{ message: { content: '正文', tool_calls: [call] }, finish_reason: 'stop' }] };
+      await expect(readFetchChatTurn_ACU(Response.json(json), false, null, true)).rejects.toThrow('未执行的工具调用');
+      const { turn } = await readFetchChatTurn_ACU(Response.json(json), false);
+      expect(turn.toolCalls).toEqual([{ id: 'c1', name: 'read', arguments: '{}' }]);
+    });
   });
 
   it('严格错误边界：上游 error / event:error / response.failed / response.incomplete / 异常 finish_reason / 工具调用依然报错', async () => {

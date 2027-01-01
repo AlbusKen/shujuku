@@ -557,14 +557,6 @@ export function chatTurnFromJson_ACU(data: unknown): { turn: AiChatTurn_ACU; usa
   return { turn: finishChatTurn_ACU(state), usage: state.usage };
 }
 
-export interface ReadFetchChatTurnOptions_ACU {
-  /**
-   * 假流式/缓冲模式容错：允许 HTTP 200 响应在自然 EOF（无网络中断、无 Abort、无上游错误、
-   * 无异常 finish_reason、无无效 JSON）且已收到非空正文时确认完成，兼容省略 [DONE]/finish_reason 的反代。
-   */
-  readonly allowCleanEofWithContent?: boolean;
-}
-
 const NORMAL_COMPLETE_FINISH_REASONS_ACU = new Set([
   'stop',
   'end_turn',
@@ -609,29 +601,37 @@ function isHarmlessSseControlPayload_ACU(data: string): boolean {
   return /^(?:ping|pong|keep-?alive|heartbeat|ok|\[openrouter processing\]|:.*)$/i.test(data);
 }
 
+/** 零层只确认宿主返回的可见正文，不执行工具，也不把参数当作正文。 */
+export function chatBodyFromJson_ACU(json: unknown): string {
+  const body = { sawToolCall: false };
+  const { turn } = finalizeJsonChatResponse_ACU(json, true, body);
+  const content = turn.content.trim();
+  if (content) return content;
+  if (body.sawToolCall) throw new Error('模型只返回了工具调用，没有正文，未确认正文。');
+  throw new Error('酒馆主 API 未返回有效正文。');
+}
+
 function finalizeJsonChatResponse_ACU(
   json: unknown,
   requireComplete: boolean,
-  allowCleanEofWithContent: boolean,
+  body?: { sawToolCall: boolean },
 ): { turn: AiChatTurn_ACU; usage: unknown } {
   if (Array.isArray(json)) {
     const state = accumulator_ACU();
     let completed = false;
     for (const item of json) {
-      if (requireComplete && isCompleteChatResponse_ACU(item)) completed = true;
+      if (requireComplete && isCompleteChatResponse_ACU(item, body)) completed = true;
       else if (!requireComplete && item && typeof item === 'object' && !Array.isArray(item) && (item as Record<string, any>).error) {
         const detail = describeCompleteResponseUpstreamError_ACU(item as Record<string, any>);
         throw new Error(`API请求失败: ${detail || '上游返回错误'}`);
       }
       absorbChatCompletionEvent_ACU(state, item);
     }
-    if (requireComplete && !completed && !(allowCleanEofWithContent && state.content.trim().length > 0)) {
-      throw new Error('正文响应缺少完整终态，未确认正文。');
-    }
+    if (requireComplete && !body && !completed) throw new Error('正文响应缺少完整终态，未确认正文。');
     return { turn: finishChatTurn_ACU(state), usage: state.usage };
   }
   if (requireComplete) {
-    const complete = isCompleteChatResponse_ACU(json);
+    const complete = isCompleteChatResponse_ACU(json, body);
     const record = (json && typeof json === 'object' ? json : {}) as Record<string, any>;
     const parsed = Array.isArray(record.content)
       ? chatTurnFromJson_ACU({
@@ -639,9 +639,7 @@ function finalizeJsonChatResponse_ACU(
         usage: record.usage,
       })
       : chatTurnFromJson_ACU(json);
-    if (!complete && !(allowCleanEofWithContent && parsed.turn.content.trim().length > 0)) {
-      throw new Error('正文响应缺少完整终态，未确认正文。');
-    }
+    if (!body && !complete) throw new Error('正文响应缺少完整终态，未确认正文。');
     return parsed;
   }
   if (json && typeof json === 'object' && (json as Record<string, any>).error) {
@@ -657,14 +655,12 @@ export async function readFetchChatTurn_ACU(
   signal?: AbortSignal | null,
   requireComplete = false,
   onTextPreview?: (body: string) => void,
-  options?: ReadFetchChatTurnOptions_ACU,
 ): Promise<{ turn: AiChatTurn_ACU; usage: unknown }> {
-  const allowCleanEofWithContent = options?.allowCleanEofWithContent === true;
   const contentType = (response.headers?.get('content-type') ?? '').toLowerCase();
   if ((!streaming || contentType.includes('application/json')) && !contentType.includes('text/event-stream')) {
     const json = await response.json();
     throwIfAborted_ACU(signal);
-    return finalizeJsonChatResponse_ACU(json, requireComplete, allowCleanEofWithContent);
+    return finalizeJsonChatResponse_ACU(json, requireComplete);
   }
   if (requireComplete && !response.body) throw new Error('正文流缺少响应体，未确认正文。');
   const reader = response.body!.getReader();
@@ -781,7 +777,7 @@ export async function readFetchChatTurn_ACU(
         } catch { /* 非单块 JSON，继续尝试 NDJSON */ }
         if (parsedAsJson) {
           throwIfAborted_ACU(signal);
-          const result = finalizeJsonChatResponse_ACU(fallbackJson, requireComplete, allowCleanEofWithContent);
+          const result = finalizeJsonChatResponse_ACU(fallbackJson, requireComplete);
           if (onTextPreview && !signal?.aborted && result.turn.content && result.turn.content !== lastPreview) {
             lastPreview = result.turn.content;
             try { onTextPreview(result.turn.content); }
@@ -811,9 +807,7 @@ export async function readFetchChatTurn_ACU(
     }
     if (requireComplete) {
       throwIfAborted_ACU(signal);
-      if (!completed && !(allowCleanEofWithContent && state.content.trim().length > 0)) {
-        throw new Error('正文流在完整终态前结束，未确认正文。');
-      }
+      if (!completed) throw new Error('正文流在完整终态前结束，未确认正文。');
     }
   } finally {
     reader.releaseLock();
@@ -841,8 +835,8 @@ function describeCompleteResponseUpstreamError_ACU(record: Record<string, any>):
   return '';
 }
 
-/** 仅用于零层完整正文确认；未知终态不推测为成功。 */
-function isCompleteChatResponse_ACU(json: unknown): boolean {
+/** 非流式正文可附带工具调用，其他严格读取仍拒绝未执行的工具。 */
+function isCompleteChatResponse_ACU(json: unknown, body?: { sawToolCall: boolean }): boolean {
   if (!json || typeof json !== 'object' || Array.isArray(json)) return false;
   const record = json as Record<string, any>;
   if (record.error || record.type === 'error' || record.type === 'response.failed' || record.response?.error) {
@@ -875,18 +869,22 @@ function isCompleteChatResponse_ACU(json: unknown): boolean {
     ? rawReason.trim().toLowerCase()
     : (rawReason === undefined || rawReason === null ? '' : String(rawReason).trim().toLowerCase());
   const hasMeaningfulReason = rawReason !== undefined && rawReason !== null && !NON_TERMINAL_FINISH_REASONS_ACU.has(normalizedReason);
-  if (hasMeaningfulReason && !NORMAL_COMPLETE_FINISH_REASONS_ACU.has(normalizedReason)) {
+  const toolFinish = body !== undefined && (normalizedReason === 'tool_calls' || normalizedReason === 'tool_use');
+  if (hasMeaningfulReason && !toolFinish && !NORMAL_COMPLETE_FINISH_REASONS_ACU.has(normalizedReason)) {
     throw new Error(`正文响应未正常完成（finish_reason=${String(rawReason)}），未确认正文。`);
   }
-  if (choice?.message?.tool_calls?.length || choice?.delta?.tool_calls?.length
+  if (toolFinish || choice?.message?.tool_calls?.length || choice?.delta?.tool_calls?.length
     || record.content_block?.type === 'tool_use' || record.content?.some?.((part: any) => part?.type === 'tool_use')
     || (record.type === 'response.output_item.added' && record.item?.type === 'function_call')
+    || (body && record.type === 'response.output_item.done' && record.item?.type === 'function_call')
     || record.output?.some?.((item: any) => item?.type === 'function_call')
     || record.response?.output?.some?.((item: any) => item?.type === 'function_call')
     || candidate?.content?.parts?.some?.((part: any) => part?.functionCall)) {
-    throw new Error('正文响应包含未执行的工具调用，未确认正文。');
+    if (!body) throw new Error('正文响应包含未执行的工具调用，未确认正文。');
+    body.sawToolCall = true;
   }
-  return record.type === 'message_stop'
+  return toolFinish
+    || record.type === 'message_stop'
     || (record.type === 'response.completed' && (!responseStatus || responseStatus === 'completed'))
     || (Array.isArray(record.output) && responseStatus === 'completed')
     || record.event_type === 'stream-end'

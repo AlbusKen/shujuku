@@ -583,7 +583,6 @@ describe('zero-layer turnPrompts request-level injection & persistence (Step 2)'
         lease.captureOnly({
           payload: { messages: clonedMessages, stream: false },
           headers: { 'Content-Type': 'application/json' },
-          streaming: false,
           messages: clonedMessages,
         });
         return;

@@ -514,7 +514,6 @@ describe('zero-layer options propagation & dbAssist switches (Step 1)', () => {
       lease?.captureOnly?.({
         payload: { messages: msgs, stream: false },
         headers: { 'Content-Type': 'application/json' },
-        streaming: false,
         messages: msgs,
       });
     });

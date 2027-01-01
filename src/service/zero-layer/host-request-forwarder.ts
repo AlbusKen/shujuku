@@ -4,20 +4,17 @@ import {
   type InterceptedHostRequest_ACU,
 } from '../../data/gateways/host-generation-interceptor';
 import { pristineFetch_ACU } from '../../data/gateways/pristine-fetch';
-import { SillyTavern_API_ACU } from '../../shared/host-api';
-import { getHostWindow } from '../../shared/runtime-env';
-import { readFetchChatTurn_ACU } from '../ai/native-tool';
+import { chatBodyFromJson_ACU } from '../ai/native-tool';
 
 const CHAT_COMPLETION_GENERATE_URL_ACU = '/api/backends/chat-completions/generate';
 const ZERO_LAYER_REQUEST_ID_ACU = '_acu_zero_layer_attempt_id';
 const HTTP_ERROR_BODY_SUMMARY_LIMIT_ACU = 300;
 
 export interface ZeroLayerCapturedPrompt_ACU {
-  /** 宿主已装配的完整原始请求体（仅剥除内部认领字段，并已写入最终 stream）。 */
+  /** 宿主装配的请求体，已剥除内部认领字段。 */
   readonly payload: Record<string, unknown>;
   /** 沿用宿主 fetch 的请求头（含 CSRF），并在缺失时补全 Content-Type。 */
   readonly headers: Record<string, string>;
-  readonly streaming: boolean;
   /** 只读消息视图，与 payload.messages 同源。 */
   readonly messages: unknown[];
 }
@@ -63,56 +60,6 @@ function assertCurrent_ACU(lease: ZeroLayerRequestLease_ACU, signal?: AbortSigna
   }
 }
 
-/** 读取酒馆当前 Chat Completion 预设的真实流式开关（oai_settings.stream_openai）。 */
-function readHostPresetStreaming_ACU(): boolean | undefined {
-  try {
-    const direct = (SillyTavern_API_ACU as { chatCompletionSettings?: { stream_openai?: unknown } } | undefined)
-      ?.chatCompletionSettings?.stream_openai;
-    if (typeof direct === 'boolean') return direct;
-    const hostCtx = (getHostWindow() as {
-      SillyTavern?: { getContext?: () => { chatCompletionSettings?: { stream_openai?: unknown } } };
-    } | undefined)?.SillyTavern?.getContext?.();
-    if (typeof hostCtx?.chatCompletionSettings?.stream_openai === 'boolean') {
-      return hostCtx.chatCompletionSettings.stream_openai;
-    }
-    const ctx = (globalThis as {
-      SillyTavern?: { getContext?: () => { chatCompletionSettings?: { stream_openai?: unknown } } };
-    }).SillyTavern?.getContext?.();
-    const fallback = ctx?.chatCompletionSettings?.stream_openai;
-    return typeof fallback === 'boolean' ? fallback : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** 与 SillyTavern openai.js 保持一致：o1 及 Workers AI JSON Schema 不开启流式。 */
-function isHostStreamingDisallowedForPayload_ACU(payload: Record<string, unknown>): boolean {
-  const source = payload.chat_completion_source;
-  const model = payload.model;
-  const isO1 = (source === 'openai' || source === 'azure_openai' || source === 'openrouter')
-    && (model === 'o1' || model === 'o1-2024-12-17');
-  const isWorkersAiJsonMode = source === 'workers_ai' && Boolean(payload.json_schema);
-  return isO1 || isWorkersAiJsonMode;
-}
-
-function resolveRequestStreaming_ACU(
-  payload: Record<string, unknown>,
-  presetStreaming: boolean | undefined,
-): boolean {
-  if (payload.stream !== undefined && typeof payload.stream !== 'boolean') {
-    throw new Error('酒馆最终请求的 stream 字段无效，数据库未发送请求。');
-  }
-  // SillyTavern 对 type === 'quiet' 强制 stream: false；零层正文改回跟随酒馆当前预设的 stream_openai。
-  if (payload.type === 'quiet') {
-    if (typeof presetStreaming === 'boolean') {
-      return presetStreaming && !isHostStreamingDisallowedForPayload_ACU(payload);
-    }
-    return (payload.stream as boolean | undefined) ?? false;
-  }
-  if (typeof payload.stream === 'boolean') return payload.stream;
-  return (presetStreaming ?? false) && !isHostStreamingDisallowedForPayload_ACU(payload);
-}
-
 /** 合并宿主请求头与拦截到的 fetch 请求头（后者优先，忽略大小写去重，确保 Content-Type）。 */
 function buildForwardHeaders_ACU(requestHeaders?: Record<string, string>): Record<string, string> {
   const result: Record<string, string> = {};
@@ -139,20 +86,15 @@ function buildForwardHeaders_ACU(requestHeaders?: Record<string, string>): Recor
 function buildCapturedRequest_ACU(
   payload: Record<string, unknown>,
   requestHeaders: Record<string, string> | undefined,
-  presetStreaming: boolean | undefined,
 ): ZeroLayerCapturedPrompt_ACU {
   if (!Array.isArray(payload.messages) || payload.messages.length === 0) {
     throw new Error('酒馆最终请求缺少消息，数据库未发送请求。');
   }
-  const streaming = resolveRequestStreaming_ACU(payload, presetStreaming);
-  const forwardedPayload = structuredClone(payload);
-  delete forwardedPayload[ZERO_LAYER_REQUEST_ID_ACU];
-  forwardedPayload.stream = streaming;
+  delete payload[ZERO_LAYER_REQUEST_ID_ACU];
   return {
-    payload: forwardedPayload,
+    payload,
     headers: buildForwardHeaders_ACU(requestHeaders),
-    streaming,
-    messages: forwardedPayload.messages as unknown[],
+    messages: payload.messages,
   };
 }
 
@@ -181,17 +123,14 @@ async function createHttpError_ACU(response: Response): Promise<Error> {
   return error;
 }
 
-/**
- * 将已捕获的宿主生成请求体原样经 pristineFetch 转发到酒馆主 API 生成端点，
- * 采用假流式（流式接收期间内部完整缓冲，不向外推送半截正文，待输出完毕后再一次性返回）解析完整正文。
- * 串行正文转发与并发 Stage 2 复用同一出口。
- */
+/** 串行与并发正文统一走非流式，让宿主扩展在 response.json() 中完成工具输出格式化。 */
 export async function forwardZeroLayerHostRequest_ACU(
   captured: ZeroLayerCapturedPrompt_ACU,
   options?: ZeroLayerForwardOptions_ACU,
 ): Promise<string> {
   const signal = options?.signal ?? null;
   if (signal?.aborted) throw createAbortError_ACU();
+  captured.payload.stream = false;
   const response = await pristineFetch_ACU(CHAT_COMPLETION_GENERATE_URL_ACU, {
     method: 'POST',
     headers: captured.headers,
@@ -203,18 +142,9 @@ export async function forwardZeroLayerHostRequest_ACU(
   if (!response.ok) {
     throw await createHttpError_ACU(response);
   }
-  const parsed = await readFetchChatTurn_ACU(
-    response,
-    captured.streaming,
-    signal,
-    true,
-    // 假流式：流式传输期间仅在内部完整缓冲，绝不中途触发半截预览/剧情加载。
-    undefined,
-    { allowCleanEofWithContent: true },
-  );
+  const json = await response.json();
   if (signal?.aborted) throw createAbortError_ACU();
-  const body = parsed.turn.content.trim();
-  if (!body) throw new Error('酒馆主 API 未返回有效正文。');
+  const body = chatBodyFromJson_ACU(json);
   if (options?.onPreview) {
     try { options.onPreview(body); }
     catch { /* 展示回调异常不影响完整正文返回与提交。 */ }
@@ -230,9 +160,7 @@ export function installZeroLayerRequestForwarder_ACU(options: ZeroLayerRequestFo
     claim(request) {
       const lease = options.claim(request);
       if (!lease) return null;
-      // 流式设置在认领时冻结，不在异步读取 body 后漂移。
-      const presetStreaming = readHostPresetStreaming_ACU();
-      return () => forward_ACU(request, lease, presetStreaming);
+      return () => forward_ACU(request, lease);
     },
   });
 }
@@ -240,7 +168,6 @@ export function installZeroLayerRequestForwarder_ACU(options: ZeroLayerRequestFo
 async function forward_ACU(
   request: InterceptedHostRequest_ACU,
   lease: ZeroLayerRequestLease_ACU,
-  presetStreaming: boolean | undefined,
 ): Promise<void> {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -250,7 +177,7 @@ async function forward_ACU(
     assertCurrent_ACU(lease, request.signal);
     const payload = await request.readPayload();
     assertCurrent_ACU(lease, request.signal);
-    const captured = buildCapturedRequest_ACU(payload, request.headers, presetStreaming);
+    const captured = buildCapturedRequest_ACU(payload, request.headers);
     // 并发打标捕获模式：仅抓取宿主已装配的完整原始请求后立即释放宿主，远端生成在锁外并发执行。
     if (typeof lease.captureOnly === 'function') {
       lease.captureOnly(captured);
