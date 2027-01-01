@@ -14,6 +14,7 @@ import type { ContinuationLogicalRef_ACU } from '../continuation/model';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { runChatWriteExclusiveWithTableWrites_ACU } from '../table/table-write-transaction';
 import { applyZeroLayerCommand_ACU, mergeZeroLayerEffectReceipt_ACU, type ZeroLayerCommand_ACU } from './store-command';
+import { publishedMaterialFingerprint_ACU } from './branch-materials';
 import { assertBridgeSource_ACU } from './bridge-source';
 import { assertBridgeConfig_ACU } from './bridge-config';
 import type { ZeroLayerExitSelection_ACU, ZeroLayerExitAssignment_ACU } from './exit-model';
@@ -294,6 +295,12 @@ export class ZeroLayerStore_ACU {
       anchorTurn.updatedAt = Math.max(Date.now(), anchorTurn.updatedAt);
 
       const updateTableReceipt = (targetTurn: typeof anchorTurn, tableRes: ZeroLayerTableResult_ACU) => {
+        // 仅在授权回填占位表时更新发布快照中的表格，不从当前分支重建历史资料。
+        const snapshot = targetTurn.publishedMaterials;
+        if (snapshot) {
+          snapshot.table = structuredClone(tableRes);
+          snapshot.fingerprint = publishedMaterialFingerprint_ACU(snapshot);
+        }
         const fp = getTableDataFingerprint_ACU(tableRes);
         const receipt = targetTurn.effectReceipts.find(item => item.kind === 'table');
         if (receipt) {

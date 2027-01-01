@@ -560,6 +560,27 @@ describe('zero-layer anchored async table backfill', () => {
     return { envelope, settledResult };
   }
 
+  it('keeps the material snapshot valid after actual publication and anchored backfill', async () => {
+    const { envelope, settledResult } = await buildSinglePendingEnvelope('published-material');
+    envelope.branches[0].headTurnId = null;
+    envelope.turns[0].phase = 'effects-durable';
+    mockState.serverChat = structuredClone(mockState.chat);
+    const store = new ZeroLayerStore_ACU();
+    const published = await store.commit({ type: 'transition-turn', phase: 'published',
+      turnId: 't1', attemptId: 'att-1' }, envelope.revision);
+    const snapshot = published.turns[0].publishedMaterials!;
+    expect(snapshot.table).not.toEqual(settledResult);
+    const result = await store.commitAnchoredTableBackfill(published.sessionId, published.activeBranchId, {
+      turnId: 't1', attemptId: 'att-1', floorId: 'f-a1', result: settledResult, status: 'settled',
+    });
+    expect(result.applied).toBe(true);
+    const saved = await store.read();
+    expect(saved!.turns[0].publishedMaterials).toMatchObject({
+      table: settledResult, continuation: snapshot.continuation, simulation: snapshot.simulation,
+      sourceRevision: snapshot.sourceRevision,
+    });
+  });
+
   it('enables a reconciled bridge after chat[0] receives database scoped config', async () => {
     const { envelope } = await buildSinglePendingEnvelope('enable-after-scoped-config');
     envelope.enabled = false;
