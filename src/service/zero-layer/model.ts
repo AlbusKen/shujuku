@@ -194,7 +194,34 @@ export interface ZeroLayerPublishedMaterialSnapshot_ACU {
   fingerprint: string;
 }
 
+export interface ZeroLayerChronicleRow_ACU {
+  indexCode: string;
+  timeSpan: string;
+  summary: string;
+  chronicleText: string;
+  participants: string[];
+  recallTags: string;
+}
+
+export interface ZeroLayerProgramChronicle_ACU {
+  batchId: string;
+  anchorTurnId: string | null;
+  sheetKey: string;
+  rowId: string;
+  row: ZeroLayerChronicleRow_ACU;
+}
+
+export interface AppendZeroLayerChronicleInput_ACU {
+  expectedSessionId: string;
+  expectedBranchId: string;
+  expectedHeadTurnId: string | null;
+  expectedRevision: number;
+  batchId: string;
+  row: ZeroLayerChronicleRow_ACU;
+}
+
 export interface ZeroLayerBranch_ACU {
+  programChronicles?: ZeroLayerProgramChronicle_ACU[];
   branchId: string;
   headTurnId: string | null;
   /** 共享前缀保留原身份；分支 lineage 不赋予旧回合新的 FloorRef。 */
@@ -235,6 +262,7 @@ export type ZeroLayerEnableGuard_ACU = (current: ZeroLayerEnvelope_ACU) => boole
 export type ZeroLayerErrorCode_ACU = 'chat-unavailable' | 'carrier-unavailable'
   | 'scope-changed' | 'source-changed' | 'corrupt-data' | 'unsupported-version'
   | 'chronicle-failed' | 'invalid-query' | 'hybrid-mode-required' | 'chronicle-not-found' | 'participant-column-missing'
+  | 'invalid-chronicle' | 'batch-conflict' | 'index-conflict'
   | 'revision-conflict' | 'invalid-transition' | 'mode-disabled'
   | 'pending-turn' | 'persist-failed' | 'persist-unknown' | 'effects-pending' | 'migration-conflict'
   | 'history-unavailable' | 'host-cold-swipes';

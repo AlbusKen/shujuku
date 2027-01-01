@@ -3,6 +3,7 @@ import type { ZeroLayerFloorRef_ACU } from './timeline';
 import { checkpointPath_ACU, checkpointTurnRef_ACU, checkpointFingerprint_ACU as fingerprint } from './checkpoint-payload';
 import { validatePublishedMaterials_ACU } from './branch-materials';
 import { checkpointSetFingerprint_ACU } from './checkpoint-validation';
+import { programChroniclesThrough_ACU } from './program-chronicles';
 
 export type ZeroLayerBranchCommand_ACU =
   | { type: 'fork-branch'; branchId: string; head: Extract<ZeroLayerFloorRef_ACU, { kind: 'logical' }> | null }
@@ -77,7 +78,10 @@ function restoreForkBranch_ACU(source: ZeroLayerEnvelope_ACU, branch: ZeroLayerB
       checkpoints.active.fingerprint = checkpointSetFingerprint_ACU(checkpoints.active);
     }
   }
+  const records = branch.programChronicles && programChroniclesThrough_ACU(branch.programChronicles,
+    turn ? path.slice(0, path.indexOf(turn) + 1) : []);
   return { branchId: command.branchId, headTurnId: turn?.turnId ?? null,
+    ...(records?.length ? { programChronicles: structuredClone(records) } : {}),
     fork: { sourceBranchId: branch.branchId, headTurnId: turn?.turnId ?? null, sourceRevision: source.revision },
     bridge: structuredClone(bridge!), continuation, simulation,
     ...(checkpoints ? { checkpoints } : {}) };

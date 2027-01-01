@@ -13,6 +13,66 @@ import { applyZeroLayerBridgeCommand_ACU, type ZeroLayerBridgeCommand_ACU } from
 import { applyZeroLayerBranchCommand_ACU, type ZeroLayerBranchCommand_ACU } from './branch-command';
 import { abandonZeroLayerTurn_ACU, suspendZeroLayerEnvelope_ACU } from './lifecycle-command';
 import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
+import { allocateStableRowId_ACU, createStableRowIdReservation_ACU } from '../../shared/stable-row-id-allocator';
+import { resolveCurrentChatFillMode_ACU } from '../fill-mode/fill-mode-chat-record';
+import { findChronicleSheetForHybridAlgo_ACU } from '../hybrid-algo-recall/hybrid-algo-mode-state';
+import { getPublishedZeroLayerPath_ACU } from './timeline';
+import { captureZeroLayerTableInput_ACU } from './table-state';
+import { programChronicleColumns_ACU } from './program-chronicles';
+import type { AppendZeroLayerChronicleInput_ACU } from './model';
+
+export type AppendChronicleCommand_ACU = Omit<AppendZeroLayerChronicleInput_ACU, 'expectedRevision'> & {
+  type: 'append-chronicle';
+};
+
+/** 在 store 的载体队列中判定重复请求；已确认的同批次只读返回，不要求旧 revision 仍有效。 */
+export function applyAppendChronicle_ACU(current: ZeroLayerEnvelope_ACU | null, command: AppendChronicleCommand_ACU,
+  expectedRevision: number | null, context: ZeroLayerCarrierContext_ACU) {
+  assertZeroLayerFeatureEnabled_ACU();
+  if (!current?.enabled) throw new ZeroLayerError_ACU('mode-disabled', '零层模式未启用。');
+  if (current.sessionId !== command.expectedSessionId || current.activeBranchId !== command.expectedBranchId) {
+    throw new ZeroLayerError_ACU('scope-changed', '写入目标会话或分支已变化。');
+  }
+  const mode = resolveCurrentChatFillMode_ACU();
+  if (mode.recordStatus === 'invalid') throw new ZeroLayerError_ACU('corrupt-data', '聊天填表模式记录无效。');
+  if (mode.mode !== 'hybrid_algo') throw new ZeroLayerError_ACU('hybrid-mode-required', '程序纪要需要混合模式。');
+  const branch = current.branches.find(item => item.branchId === current.activeBranchId)!;
+  const existing = branch.programChronicles?.find(item => item.batchId === command.batchId);
+  const { row, batchId } = command;
+  if (existing) {
+    const saved = existing.row;
+    if (saved.indexCode !== row.indexCode || saved.timeSpan !== row.timeSpan || saved.summary !== row.summary
+      || saved.chronicleText !== row.chronicleText || saved.recallTags !== row.recallTags
+      || saved.participants.length !== row.participants.length || saved.participants.some((name, i) => name !== row.participants[i])) {
+      throw new ZeroLayerError_ACU('batch-conflict', '已确认批次的纪要内容不同。');
+    }
+    return { candidate: current, duplicate: true };
+  }
+  if (branch.headTurnId !== command.expectedHeadTurnId || current.revision !== expectedRevision) {
+    throw new ZeroLayerError_ACU('revision-conflict', '分支前沿或 revision 已变化，请重新读取。');
+  }
+  if (current.turns.some(turn => turn.branchId === branch.branchId && isPending_ACU(turn))) {
+    throw new ZeroLayerError_ACU('pending-turn', '请等待在途回合完成。');
+  }
+  if (branch.checkpoints?.pending || branch.checkpoints?.cleanupPending
+    || getPublishedZeroLayerPath_ACU(current).some(turn => turn.tableBackfillStatus === 'pending')) {
+    throw new ZeroLayerError_ACU('effects-pending', '请等待检查点与后台填表完成。');
+  }
+  const { tableData } = captureZeroLayerTableInput_ACU(current, context.chat);
+  const target = findChronicleSheetForHybridAlgo_ACU(tableData);
+  if (!target) throw new ZeroLayerError_ACU('chronicle-not-found', '分支没有纪要表。');
+  const columns = programChronicleColumns_ACU(target.sheet);
+  const rows = target.sheet.content.slice(1);
+  if (rows.some(cells => cells[columns.indexCode]?.trim() === row.indexCode)) {
+    throw new ZeroLayerError_ACU('index-conflict', '编码索引已使用。');
+  }
+  const rowId = allocateStableRowId_ACU(createStableRowIdReservation_ACU(rows));
+  const candidate = structuredClone(current);
+  const destination = candidate.branches.find(item => item.branchId === branch.branchId)!;
+  (destination.programChronicles ??= []).push({ batchId, anchorTurnId: branch.headTurnId, sheetKey: target.key, rowId, row });
+  candidate.revision += 1;
+  return { candidate: validateZeroLayerEnvelope_ACU(candidate), duplicate: false };
+}
 
 export type ZeroLayerCommand_ACU =
   | { type: 'initialize'; apiPresetName: string }

@@ -4,6 +4,7 @@ import { checkpointFingerprint_ACU as fingerprint, checkpointTurnRef_ACU } from 
 import { carrierSwipeId_ACU } from './carrier-context';
 import { readZeroLayerPublishedMaterials_ACU } from './published-materials';
 import { readCheckpointMaterials_ACU } from './checkpoint-materials';
+import { protectProgramChronicles_ACU } from './program-chronicles';
 import { buildZeroLayerTimeline_ACU } from './timeline';
 import { captureBridgeConfig_ACU } from './bridge-config';
 
@@ -33,6 +34,7 @@ export function captureExitSource_ACU(source: ZeroLayerEnvelope_ACU,
   requireExit_ACU(materials.continuation && materials.simulation, '三类退出恢复素材不完整。');
   const table = readCheckpointMaterials_ACU(source).table;
   requireExit_ACU(table, '退出缺少所选 head 的表格结算。');
+  table.tableData = protectProgramChronicles_ACU(table.tableData, branch?.programChronicles);
   return { branch: branch!, head, target, materials, table,
     timeline: buildZeroLayerTimeline_ACU(source, chat), config: captureBridgeConfig_ACU(chat) };
 }

@@ -1,4 +1,5 @@
 import type { Sheet_ACU, TableDataObject_ACU } from '../../shared/models/table-data';
+import { protectProgramChronicles_ACU, programChroniclesThrough_ACU } from './program-chronicles';
 import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU, settings_ACU } from '../runtime/state-manager';
 import { getApiConfigByPreset_ACU, requireResolvedApiPreset_ACU } from '../ai/api-call';
 import { normalizeApiRequestTimeout_ACU } from '../settings/api-preset-service';
@@ -41,6 +42,7 @@ export function createZeroLayerTableSettlement_ACU(store: ZeroLayerStore_ACU): Z
       throw new ZeroLayerError_ACU('effects-pending', '回合缺少已保存正文或可恢复的表格基底。');
     }
     const input = turn.tableInput;
+    const records = current.branches.find(branch => branch.branchId === turn.branchId)?.programChronicles;
     const assertCurrent = () => {
       if (signal.aborted) throw new ZeroLayerError_ACU('scope-changed', '表格结算已中止。');
       assertZeroLayerCarrier_ACU(context);
@@ -80,6 +82,7 @@ export function createZeroLayerTableSettlement_ACU(store: ZeroLayerStore_ACU): Z
       completedAiFloorBySheetKey: input.completedAiFloorBySheetKey,
       filledSheetKeys: [], completedBucketIds: [],
     });
+    candidate.tableData = protectProgramChronicles_ACU(candidate.tableData, records);
     validateZeroLayerTableCandidate_ACU(candidate, logicalTarget.floorId);
 
     // 始终从请求前持久基底规划，不能用已完成候选重新分批而改变桶身份。
@@ -212,8 +215,9 @@ export function createZeroLayerTableSettlement_ACU(store: ZeroLayerStore_ACU): Z
             throw new ZeroLayerError_ACU('effects-pending', '逻辑填表候选应用失败，尚未确认本桶。');
           }
           // 仅合并授权目标表，detached runtime 的活动表投影不能删除其他持久表。
-          const tableData = structuredClone(candidate.tableData);
+          let tableData = structuredClone(candidate.tableData);
           for (const key of bucket.sheetKeys) tableData[key] = structuredClone(applied.tableData[key]);
+          tableData = protectProgramChronicles_ACU(tableData, records);
           validateZeroLayerTableData_ACU(tableData);
           const frontier = { ...candidate.completedAiFloorBySheetKey };
           for (const key of bucket.sheetKeys) frontier[key] = aiMessageIndices.indexOf(lastIndex) + 1;
@@ -282,6 +286,8 @@ export async function carryForwardZeroLayerTableSettlement_ACU(
     filledSheetKeys: [],
     completedBucketIds: [],
   });
+  const records = envelope.branches.find(branch => branch.branchId === turn.branchId)?.programChronicles;
+  candidate.tableData = protectProgramChronicles_ACU(candidate.tableData, records);
   validateZeroLayerTableCandidate_ACU(candidate, turn.assistantFloor.floorId);
   const { completedBucketIds: _completed, ...result } = candidate;
   validateZeroLayerTableResult_ACU(result, turn.assistantFloor.floorId);
@@ -320,9 +326,11 @@ export async function computeAnchoredTableBackfill_ACU(
     throw new ZeroLayerError_ACU('invalid-transition', '锚点回合不存在或不处于待回填状态。');
   }
   const input = anchorTurn.tableInput;
+  const allRecords = envelope.branches.find(branch => branch.branchId === envelope.activeBranchId)?.programChronicles;
+  const records = allRecords && programChroniclesThrough_ACU(allRecords, path.slice(0, path.indexOf(anchorTurn) + 1));
   const fallbackResult: ZeroLayerTableResult_ACU = {
     floorId: anchorTurn.assistantFloor.floorId,
-    tableData: structuredClone(input.tableData),
+    tableData: protectProgramChronicles_ACU(structuredClone(input.tableData), records),
     completedAiFloorBySheetKey: structuredClone(input.completedAiFloorBySheetKey),
     filledSheetKeys: [],
   };
@@ -379,7 +387,7 @@ export async function computeAnchoredTableBackfill_ACU(
     role: 'assistant',
   };
 
-  let workingTableData: TableDataObject_ACU = structuredClone(input.tableData);
+  let workingTableData: TableDataObject_ACU = structuredClone(fallbackResult.tableData);
   let workingFrontier: Record<string, number> = structuredClone(input.completedAiFloorBySheetKey);
   const filledSheetKeys = new Set<string>();
 
@@ -528,10 +536,10 @@ export async function computeAnchoredTableBackfill_ACU(
         const nextTableData = structuredClone(workingTableData);
         for (const key of bucket.sheetKeys) {
           nextTableData[key] = structuredClone(applied.tableData[key]);
-          filledSheetKeys.add(key);
         }
         validateZeroLayerTableData_ACU(nextTableData);
-        workingTableData = nextTableData;
+        workingTableData = protectProgramChronicles_ACU(nextTableData, records);
+        for (const key of bucket.sheetKeys) filledSheetKeys.add(key);
         const nextFrontier = { ...workingFrontier };
         for (const key of bucket.sheetKeys) {
           nextFrontier[key] = aiMessageIndices.indexOf(lastIndex) + 1;

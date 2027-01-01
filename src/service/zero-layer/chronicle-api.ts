@@ -5,7 +5,8 @@ import { buildZeroLayerHybridAlgoRecallInjection_ACU, findChronicleSheetInTableD
   type BuildZeroLayerHybridAlgoRecallInjectionInput_ACU } from '../hybrid-algo-recall/runtime';
 import { assertZeroLayerCarrier_ACU, captureZeroLayerCarrier_ACU } from './carrier-context';
 import { assertZeroLayerFeatureEnabled_ACU } from './feature-policy';
-import { ZeroLayerError_ACU, type ZeroLayerErrorCode_ACU } from './model';
+import { ZeroLayerError_ACU, type ZeroLayerErrorCode_ACU, type AppendZeroLayerChronicleInput_ACU } from './model';
+import { isProgramChronicleRow_ACU } from './program-chronicles';
 import { projectZeroLayerPromptInput_ACU } from './prompt-input-transform';
 import { ZeroLayerStore_ACU } from './store';
 import { captureZeroLayerTableInput_ACU } from './table-state';
@@ -51,7 +52,7 @@ function text_ACU(value: unknown): value is string {
 }
 
 function names_ACU(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every(text_ACU);
+  return Array.isArray(value) && Array.from(value).every(text_ACU);
 }
 
 export async function recallZeroLayerChronicles_ACU(input: RecallZeroLayerChroniclesInput_ACU): Promise<ChronicleResult_ACU<RecallValue_ACU>> {
@@ -93,6 +94,31 @@ export async function recallZeroLayerChronicles_ACU(input: RecallZeroLayerChroni
       rows: injection.recallResult.selectedRows.map(row => ({ indexCode: row.indexCode,
         participants: parseChronicleParticipants_ACU(row.rawRow[columns.participants]) })),
     } };
+  } catch (error) {
+    return failure_ACU(error);
+  }
+}
+
+type AppendValue_ACU = { indexCode: string; revision: number; duplicate: boolean };
+
+/** 保存确认只针对零层载体；账本游标由调用方在成功后自行推进。 */
+export async function appendZeroLayerChronicle_ACU(input: AppendZeroLayerChronicleInput_ACU): Promise<ChronicleResult_ACU<AppendValue_ACU>> {
+  try {
+    if (!text_ACU(input?.expectedSessionId) || !text_ACU(input.expectedBranchId)
+      || (input.expectedHeadTurnId !== null && !text_ACU(input.expectedHeadTurnId))
+      || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0
+      || !text_ACU(input.batchId) || !isProgramChronicleRow_ACU(input.row)) {
+      throw new ZeroLayerError_ACU('invalid-chronicle', '纪要、标签、批次或预期快照参数无效。');
+    }
+    const { expectedSessionId, expectedBranchId, expectedHeadTurnId, expectedRevision, batchId, row } = input;
+    const indexCode = row.indexCode.trim();
+    const result = await new ZeroLayerStore_ACU().commit({
+      type: 'append-chronicle', expectedSessionId, expectedBranchId, expectedHeadTurnId, batchId: batchId.trim(),
+      row: { indexCode, timeSpan: row.timeSpan.trim(), summary: row.summary.trim(),
+        chronicleText: row.chronicleText.trim(), recallTags: row.recallTags.trim(),
+        participants: [...new Set(row.participants.map(name => name.trim()))] },
+    }, expectedRevision);
+    return { ok: true, value: { indexCode, ...result } };
   } catch (error) {
     return failure_ACU(error);
   }
