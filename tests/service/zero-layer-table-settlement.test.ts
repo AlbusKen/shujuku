@@ -107,6 +107,7 @@ import {
   type ZeroLayerEnvelope_ACU,
 } from '../../src/service/zero-layer/model';
 import {
+  carryForwardZeroLayerTableSettlement_ACU,
   computeAnchoredTableBackfill_ACU,
   createZeroLayerTableSettlement_ACU,
   resolveZeroLayerTableBucketTimeoutMs_ACU,
@@ -242,6 +243,42 @@ describe('zero-layer table settlement bucket timeout behavior', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each(['sync', 'carry', 'backfill'])('preserves program chronicles during %s settlement', async path => {
+    const envelope = path === 'backfill' ? createEnvelope('published', 'pending') : createEnvelope('response-durable');
+    const input = envelope.turns[0].tableInput!;
+    const header = ['row_id', '编码索引', '时间跨度', '概览', '纪要', '参与人', '召回标签'];
+    const program = ['1', 'AM0001', '清晨', '集合', '广场集合', '林野', '人物:林野'];
+    const ai = ['2', 'AM0002', '夜晚', '休息', '回房休息', '林野', '人物:林野'];
+    envelope.branches[0].programChronicles = [{ batchId: 'ledger', anchorTurnId: null, rowId: '1', sheetKey: 'sheet_0',
+      row: { indexCode: 'AM0001', timeSpan: '清晨', summary: '集合', chronicleText: '广场集合', participants: ['林野'], recallTags: '人物:林野' } }];
+    input.tableData.sheet_0.content = [header, program];
+    input.templateData.sheet_0.content = [header];
+    mockState.chat = [{ mes: '开场白', is_user: false, is_system: false, [ZERO_LAYER_CARRIER_FIELD_ACU]: envelope }];
+    const replacement = structuredClone(input.tableData);
+    replacement.sheet_0.content = [header, ai];
+    mockState.collectGroupFillResponse.mockResolvedValue({ success: true });
+    mockState.applyUnifiedGroupFillResponses.mockResolvedValue({ success: true, tableData: replacement });
+    const signal = new AbortController().signal;
+    if (path === 'backfill') {
+      const result = await computeAnchoredTableBackfill_ACU(envelope, mockState.chat, 'turn-1', 'attempt-1', signal);
+      expect(result.ok && result.result.tableData.sheet_0.content).toEqual([header, ai, program]);
+      return;
+    }
+    const commit = vi.fn(async command => {
+      if (command.type === 'stage-table') envelope.turns[0].tableCandidate = command.candidate;
+      return envelope;
+    });
+    const store = { commit } as unknown as ZeroLayerStore_ACU;
+    if (path === 'sync') {
+      await createZeroLayerTableSettlement_ACU(store)(envelope, 'turn-1', 'attempt-1', signal);
+    } else {
+      input.tableData.sheet_0.content = [header];
+      await carryForwardZeroLayerTableSettlement_ACU(store, envelope, 'turn-1', 'attempt-1', signal);
+    }
+    expect(commit.mock.calls.at(-1)![0].assistantData.table.tableData.sheet_0.content)
+      .toEqual(path === 'sync' ? [header, ai, program] : [header, program]);
   });
 
   it('waits for configured 180s timeout instead of aborting at 45s in createZeroLayerTableSettlement_ACU', async () => {

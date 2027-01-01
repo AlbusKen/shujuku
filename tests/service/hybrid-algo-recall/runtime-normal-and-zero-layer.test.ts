@@ -732,6 +732,25 @@ describe('hybrid-algo-recall runtime (normal mode & zero-layer)', () => {
   });
 
   describe('buildZeroLayerHybridAlgoRecallInjection_ACU (zero-layer pure sync)', () => {
+    it('applies secondary-only history depth and hard entities without leaking them through caches', () => {
+      const input = { tableData: buildChronicleTableData({}), currentInput: '检查',
+        history: ['开场', '守卫', '诊所'].map(mes => ({ mes, is_user: false })) };
+      const before = buildZeroLayerHybridAlgoRecallInjection_ACU(input).recallResult;
+      const secondary = buildZeroLayerHybridAlgoRecallInjection_ACU({ ...input,
+        secondary: { contextTurnCount: 2, entities: ['落霞山脉', '落霞山脉', '白河商会'] } }).recallResult;
+      expect(secondary.query.entityWeights.get('ent:落霞山脉')).toBe(1);
+      expect(secondary.query.entityWeights.get('ent:白河商会')).toBe(1);
+      expect(secondary.query.recentTurns.map(turn => turn.text)).toEqual(['守卫', '诊所']);
+      const isolated = buildZeroLayerHybridAlgoRecallInjection_ACU({ ...input,
+        secondary: { contextTurnCount: 0, entities: ['北门哨兵'] } }).recallResult;
+      expect(isolated.query.recentTurns).toEqual([]);
+      expect(isolated.query.entityWeights.has('ent:落霞山脉')).toBe(false);
+      const after = buildZeroLayerHybridAlgoRecallInjection_ACU(input).recallResult;
+      expect(after.query.entityWeights).toEqual(before.query.entityWeights);
+      expect(after.selectedIndexCodes).toEqual(before.selectedIndexCodes);
+      expect(after.query.recentTurns).toEqual(before.query.recentTurns);
+    });
+
     it('hides recall_tags and row_id columns, applies default/custom template & placement, outputs filterTexts, and NEVER touches host worldbook API', () => {
       const tableData = buildChronicleTableData({
         entryPlacement: { position: 'before_character_definition', depth: 4, order: 10000 },

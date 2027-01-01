@@ -11,6 +11,7 @@ import {
   CONFIDENCE_POOL_CACHE_MAX_ACU,
 } from './confidence-pool-builder';
 import { buildHybridAlgoQuery_ACU } from './query-builder';
+import { extractTableCorpus_ACU } from './chronicle-extractor';
 import {
   computeJaccardSimilarity_ACU,
   extractBigramSet_ACU,
@@ -1238,10 +1239,19 @@ export function runHybridAlgoRecall_ACU(
   input: RunHybridAlgoRecallInput_ACU,
 ): HybridAlgoRecallResult_ACU {
   const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  // 外部已知实体只进入本次语料，在标签实体归并前作为硬源登记；两层缓存都不能复用。
+  const preExtractedCorpus = input.entities?.length ? extractTableCorpus_ACU(input.tableData) : undefined;
+  if (preExtractedCorpus && input.entities) {
+    for (const canonical of input.entities) {
+      preExtractedCorpus.hardEntities.push({ canonical, aliases: [], category: 'other', sourceTableName: '程序实体' });
+    }
+  }
+  const bypassPoolCache = !!preExtractedCorpus || input.bypassPoolCache;
   const { pool, corpus } = buildConfidencePoolWithCorpus_ACU(input.tableData, {
-    bypassCache: input.bypassPoolCache,
+    bypassCache: bypassPoolCache, preExtractedCorpus,
   });
   const query = buildHybridAlgoQuery_ACU({
+    entities: input.entities,
     currentInput: input.currentInput,
     recentTurns: input.recentTurns,
     locationHint: input.locationHint,
@@ -1252,7 +1262,7 @@ export function runHybridAlgoRecall_ACU(
     pool,
     query,
     config: input.config,
-    bypassCorpusCache: input.bypassPoolCache,
+    bypassCorpusCache: bypassPoolCache,
   });
   const endTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
   return {

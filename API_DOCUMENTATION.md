@@ -18,6 +18,7 @@ if (window.AutoCardUpdaterAPI) {
 
 ## 目录
 
+- [零层纪要 API](#零层纪要-api)
 - [剧情推进预设管理 API](#剧情推进预设管理-api)
 - [数据导入导出 API](#数据导入导出-api)
 - [表格操作 API](#表格操作-api)
@@ -36,6 +37,90 @@ if (window.AutoCardUpdaterAPI) {
 - [智能续写 API](#智能续写-api)
 - [功能开关 API（桌宠 / 气泡 / 功能页）](#功能开关-api桌宠--气泡--功能页)
 - [桌宠与气泡外观 API](#桌宠与气泡外观-api)
+
+---
+
+## 零层纪要 API
+
+以下两个异步方法挂在 `window.AutoCardUpdaterAPI` 顶层。只操作当前零层聊天的活动分支；不会把普通聊天存储当作零层表底。
+
+### 开局声明及主回合条数
+
+需要零层的角色卡可在 `data.extensions.acu_zero_layer_bootstrap`（或 `extensions` 下的同名对象）
+与 `tableTemplate`、`plotPreset` 并列声明 `fillMode: 'hybrid_algo'`。仅在首楼自动接管时生效。
+先注入模板，再切换聊天模式、复核纪要表及召回标签，最后启用零层。失败时提示原因并停止启用。
+空纪要表会由模式切换补标签列，不调用补标签模型。保留种子行时应预填合法标签；声明不等于授权模型补填。
+未声明时保持原有模式流程。已启用的零层聊天不能借此切换模式。
+
+`submitZeroLayerInput`、`submitZeroLayerConcurrent`（含 `previewOnly`）的 `options.dbAssist`
+支持 `hybridRecallCount`，为 1–200 的整数。例如：
+
+```js
+const options = { dbAssist: { plot: false, hybridRecall: true, hybridRecallCount: 30 } };
+```
+
+仅覆盖当前请求的混合召回结果条数，不修改全局偏好。省略时使用原有计划；`hybridRecall: false` 优先关闭召回。
+
+### recallZeroLayerChronicles(input)
+
+```ts
+type ChronicleResult<T> = { ok: true; value: T }
+  | { ok: false; error: { code: string; message: string; retryable: boolean } };
+
+declare function recallZeroLayerChronicles(input: {
+  query: string; entities?: string[]; participants?: string[]; recentTurns?: number; count?: number;
+}): Promise<ChronicleResult<{ text: string; rows: { indexCode: string; participants: string[] }[] }>>;
+```
+
+`query` 是非空任务素材。`entities` 是已知的人名、地点、势力，按直接命中实体加权，不写入其他请求的缓存。
+`recentTurns` 按主回合前文提取规则计 AI 楼层，默认 2，传 0 不取前文。`count` 取 1–200 的整数，省略沿用混合召回计划。
+`participants` 传非空全名数组，按「参与人」列中以顿号、中英文逗号分隔的全名精确匹配，任一命中即可。
+在建池和固定近期窗口之前过滤，缺列时报错。不传过滤条件时旧模板也可用，缺列的行返回空参与人数组。
+
+```js
+const api = window.AutoCardUpdaterAPI;
+const result = await api.recallZeroLayerChronicles({
+  query: '询问旧诊所的药品', entities: ['阿青', '旧诊所'], participants: ['阿青'], recentTurns: 2, count: 30,
+});
+if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`);
+const memory = result.value.text; // 已套用注入模板，可直接放进本次消息；无命中时为空串，rows 为 []。
+```
+
+### appendZeroLayerChronicle(input)
+
+```ts
+declare function appendZeroLayerChronicle(input: {
+  expectedSessionId: string; expectedBranchId: string; expectedHeadTurnId: string | null;
+  expectedRevision: number; batchId: string;
+  row: { indexCode: string; timeSpan: string; summary: string; chronicleText: string;
+    participants: string[]; recallTags: string };
+}): Promise<ChronicleResult<{ indexCode: string; revision: number; duplicate: boolean }>>;
+```
+
+纪要表必须具有编码索引、时间跨度、概览、纪要、参与人及召回标签。编码索引由调用方续号；内部 `row_id` 由插件分配。
+标签为单行结构化文本。发起总结前记录目标快照，并将稳定的账本首尾 ID 作为批次键，例如：
+
+```js
+const api = window.AutoCardUpdaterAPI;
+const snap = await api.zeroLayer.getSnapshot({ version: 1 });
+if (!snap.ok) throw new Error(snap.error.message);
+const { sessionId, branchId, headTurnId, revision } = snap.value;
+const result = await api.appendZeroLayerChronicle({
+  expectedSessionId: sessionId, expectedBranchId: branchId, expectedHeadTurnId: headTurnId,
+  expectedRevision: revision, batchId: 'ledger:120-153',
+  row: { indexCode: 'AM0018', timeSpan: '第3天清晨', summary: '诊所重逢', chronicleText: '阿青在诊所与林野重逢。',
+    participants: ['阿青', '林野'], recallTags: '人物:阿青,林野 | 主题:重逢 | 重要度:high | 伏笔:无' },
+});
+if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`);
+// 仅此时由调用方另行保存游标。重复确认 duplicate:true 也表示该批次已写入。
+```
+
+程序行锚定写入时的已发布回合；从更早位置分叉不会继承未来批次。首回合之前写入的记录属于开场基线。
+同一可见批次、同一内容重试不重复写入；同批内容改变报 `batch-conflict`，编码冲突报 `index-conflict`。
+`pending-turn`、`effects-pending` 应等待结算或回填结束。`revision-conflict` 应重读快照并核实目标；`scope-changed` 禁止自动跨分支重投。
+`persist-failed` 表示保存未开始；`persist-unknown` 必须先显式恢复，核实结果后才可用原批次原内容再次确认。失败保持游标不动。
+其他错误包括 `mode-disabled`、`hybrid-mode-required`、`invalid-query`、`invalid-chronicle`、`chronicle-not-found`、
+`participant-column-missing`、`corrupt-data` 等，不能按无命中处理。`retryable` 不代表允许不核对快照就重发。
 
 ---
 

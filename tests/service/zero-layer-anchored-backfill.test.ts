@@ -121,6 +121,15 @@ vi.mock('../../src/service/zero-layer/bridge-config', async () => {
   };
 });
 
+import { HostChatSaveNotStartedError_ACU } from '../../src/data/gateways/chat-gateway';
+import { createZeroLayerExitApi_ACU } from '../../src/presentation/bootstrap/api-groups/zero-layer-api';
+import { captureZeroLayerTableInput_ACU, readZeroLayerBranchTableData_ACU } from '../../src/service/zero-layer/table-state';
+import { checkpointTurnRef_ACU } from '../../src/service/zero-layer/checkpoint-payload';
+import * as storageMode from '../../src/service/table/storage-mode';
+import * as sql from '../../src/service/table/sql-table-service';
+import * as fillMode from '../../src/service/fill-mode/fill-mode-chat-record';
+import * as runtimeState from '../../src/service/runtime/state-manager';
+import { captureExitSource_ACU } from '../../src/service/zero-layer/exit-source';
 import { ZERO_LAYER_CARRIER_FIELD_ACU, ZERO_LAYER_SCHEMA_VERSION_ACU, ZeroLayerError_ACU, type ZeroLayerEnvelope_ACU, type ZeroLayerTableResult_ACU } from '../../src/service/zero-layer/model';
 import { captureZeroLayerCarrier_ACU, physicalHistoryFingerprint_ACU, physicalHistorySnapshot_ACU } from '../../src/service/zero-layer/carrier-context';
 import { ZeroLayerStore_ACU } from '../../src/service/zero-layer/store';
@@ -162,6 +171,12 @@ describe('zero-layer anchored async table backfill', () => {
     const baseTable = makeTable([['1', '林野', '开局']]);
     const t1FilledTable = makeTable([['1', '林野', '第1轮已更新'], ['2', '老陶', '修补砖窑']]);
     const t2FilledTable = makeTable([['1', '林野', '第2轮已更新'], ['2', '老陶', '修补砖窑'], ['3', '苏禾', '带来草药']]);
+
+    for (const table of [baseTable, t1FilledTable, t2FilledTable]) {
+      table.sheet_log = { ...table.sheet_0, name: '纪要表', uid: 'sheet_log', content: [
+        ['row_id', '编码索引', '时间跨度', '概览', '纪要', '参与人', '召回标签'],
+      ] };
+    }
 
     mockState.chat = [{ mes: '开场白', is_user: false, is_system: false, swipe_id: 0 }];
     const fp = await physicalHistoryFingerprint_ACU(physicalHistorySnapshot_ACU(mockState.chat));
@@ -206,6 +221,9 @@ describe('zero-layer anchored async table backfill', () => {
         {
           branchId: 'br-main',
           headTurnId: 't2',
+          programChronicles: [{ anchorTurnId: null, batchId: 'initial', rowId: '1', sheetKey: 'sheet_log',
+            row: { indexCode: 'AM0001', timeSpan: '清晨', summary: '集合', chronicleText: '广场集合',
+              participants: ['林野'], recallTags: '人物:林野' } }],
         },
         {
           branchId: 'br-other',
@@ -328,6 +346,11 @@ describe('zero-layer anchored async table backfill', () => {
     const t3After = envAfterT1.turns.find(t => t.turnId === 't3')!;
 
     expect(t1After.tableBackfillStatus).toBe('settled');
+    for (const data of [(t1After.assistantFloor.data.table as ZeroLayerTableResult_ACU).tableData,
+      (t2After.assistantFloor.data.table as ZeroLayerTableResult_ACU).tableData,
+      t2After.tableInput!.tableData, t3After.tableInput!.tableData]) {
+      expect(data.sheet_log.content[1]).toEqual(['1', 'AM0001', '清晨', '集合', '广场集合', '林野', '人物:林野']);
+    }
     expect((t1After.assistantFloor.data.table as ZeroLayerTableResult_ACU).tableData.sheet_0.content.length).toBe(3);
     // t2 自动承接了 t1 的真表作为占位表与下轮填表基底（保留 t2 自己的 floorId 与 pending 状态）
     expect(t2After.tableBackfillStatus).toBe('pending');
@@ -387,11 +410,11 @@ describe('zero-layer anchored async table backfill', () => {
     pendingZeroLayerPersistence_ACU.clear();
   });
 
-  async function buildSinglePendingEnvelope(chatIdSuffix: string) {
+  async function buildSinglePendingEnvelope(chatIdSuffix: string, initialTable?: ReturnType<typeof makeTable>) {
     mockState.chatId = `chat-anchored-backfill-${chatIdSuffix}`;
     mockState.chat = [{ mes: '开场白', is_user: false, is_system: false, swipe_id: 0 }];
     const fp = await physicalHistoryFingerprint_ACU(physicalHistorySnapshot_ACU(mockState.chat));
-    const baseTable = makeTable([['1', '林野', '开局']]);
+    const baseTable = initialTable ?? makeTable([['1', '林野', '开局']]);
     const filledTable = makeTable([['1', '林野', '已回填'], ['2', '老陶', '修补完成']]);
     const placeholder: ZeroLayerTableResult_ACU = {
       floorId: 'f-a1',
@@ -559,6 +582,125 @@ describe('zero-layer anchored async table backfill', () => {
     mockState.serverChat = structuredClone(mockState.chat);
     return { envelope, settledResult };
   }
+
+  describe('分支程序纪要提交', () => {
+    const api = createZeroLayerExitApi_ACU();
+    const originalIdentity = runtimeState.currentChatFileIdentifier_ACU;
+    afterEach(() => {
+      vi.restoreAllMocks();
+      runtimeState._set_currentChatFileIdentifier_ACU(originalIdentity);
+    });
+    async function prepare() {
+      const data = makeTable([]);
+      data.sheet_0.name = '纪要表';
+      data.sheet_0.content = [
+        ['row_id', '编码索引', '时间跨度', '概览', '纪要', '重要对话', '参与人', '召回标签'],
+        ['7', 'AM0001', '昨天', '开局', '初到废土', '', '老林', '人物:老林'],
+      ];
+      const { envelope } = await buildSinglePendingEnvelope('program', data);
+      runtimeState._set_currentChatFileIdentifier_ACU(mockState.chatId);
+      vi.spyOn(runtimeState, 'getCurrentIsolationKey_ACU').mockReturnValue('');
+      vi.spyOn(storageMode, 'getCurrentStorageMode').mockReturnValue('native');
+      vi.spyOn(sql, 'captureSqlTableApplyScope_ACU').mockReturnValue({ templateDataWithRows: data } as any);
+      vi.spyOn(fillMode, 'resolveCurrentChatFillMode_ACU').mockReturnValue({ mode: 'hybrid_algo', recordStatus: 'recorded',
+        preferences: { preferences: { hybridAlgo: { resultCount: 30 } } } } as any);
+      envelope.branches[0].headTurnId = null;
+      const sim = envelope.branches[0].simulation!;
+      envelope.turns[0].assistantFloor.data.simulation = {
+        schemaVersion: 1, outcome: 'skipped-by-config', summary: '', ledger: null, projection: null,
+        ref: { sessionId: envelope.sessionId, branchId: 'br-main', turnId: 't1', attemptId: 'att-1', floorId: 'f-a1' },
+        fields: sim.fields, archive: sim.archive,
+      };
+      envelope.turns[0].phase = 'effects-durable';
+      delete envelope.turns[0].tableBackfillStatus;
+      mockState.serverChat = structuredClone(mockState.chat);
+      const store = new ZeroLayerStore_ACU();
+      const published = await store.commit({ type: 'transition-turn', phase: 'published',
+        turnId: 't1', attemptId: 'att-1' }, envelope.revision);
+      const request = { expectedSessionId: published.sessionId, expectedBranchId: published.activeBranchId,
+        expectedHeadTurnId: 't1', expectedRevision: published.revision, batchId: 'ledger:2-17',
+        row: { indexCode: 'AM0002', timeSpan: '今天', summary: '相遇', chronicleText: '在旧诊所遇到阿青',
+          participants: ['阿青', '老林'], recallTags: '人物:阿青,老林 | 主题:相遇 | 重要度:high | 伏笔:无' } };
+      return { store, published, request };
+    }
+    it('保存后立即可读、召回命中、下一回合继承，重复提交不增修订；退出携带当前纪要', async () => {
+      const { request, store, published } = await prepare();
+      const results = await Promise.all([api.appendZeroLayerChronicle(request), api.appendZeroLayerChronicle(request)]);
+      expect(results).toEqual([false, true].map(duplicate => ({ ok: true, value: {
+        duplicate, indexCode: 'AM0002', revision: published.revision + 1 } })));
+      const saved = (await store.read())!;
+      expect(saved.turns).toEqual(published.turns);
+      const input = captureZeroLayerTableInput_ACU(saved, mockState.chat);
+      expect(input.tableData.sheet_0.content[2]).toEqual(['8', 'AM0002', '今天', '相遇', '在旧诊所遇到阿青', '', '阿青、老林', request.row.recallTags]);
+      expect(readZeroLayerBranchTableData_ACU(saved)).toEqual(input.tableData);
+      expect(await api.recallZeroLayerChronicles({ query: '诊所', participants: ['阿青'] })).toEqual({ ok: true,
+        value: { text: expect.stringContaining('遇到阿青'), rows: [{ indexCode: 'AM0002', participants: ['阿青', '老林'] }] } });
+      const disabled = await store.commit({ type: 'set-enabled', enabled: false }, saved.revision);
+      const exit = captureExitSource_ACU(disabled, mockState.chat, { expectedRevision: disabled.revision,
+        head: checkpointTurnRef_ACU(disabled, disabled.turns[0]), target: disabled.branches[0].bridge!.activationCut.refs[0] } as any);
+      expect(exit.table.tableData).toEqual(input.tableData);
+    });
+    it('从共享 head 分叉只继承可见批次，回退到开场消失，切回原分支恢复', async () => {
+      const { request, store } = await prepare();
+      expect((await api.appendZeroLayerChronicle(request)).ok).toBe(true);
+      const saved = (await store.read())!;
+      const fork = await store.commit({ type: 'fork-branch', branchId: 'sibling',
+        head: checkpointTurnRef_ACU(saved, saved.turns[0]) }, saved.revision);
+      expect(readZeroLayerBranchTableData_ACU(fork).sheet_0.content).toHaveLength(3);
+      expect(await api.appendZeroLayerChronicle(request)).toMatchObject({ error: { code: 'scope-changed' } });
+      const rolled = await store.commit({ type: 'fork-branch', branchId: 'before', head: null }, fork.revision);
+      expect(readZeroLayerBranchTableData_ACU(rolled).sheet_0.content).toHaveLength(2);
+      const original = await store.commit({ type: 'select-branch', branchId: 'br-main' }, rolled.revision);
+      expect(readZeroLayerBranchTableData_ACU(original).sheet_0.content).toHaveLength(3);
+    });
+    it('拒绝过期、无效、冲突和待回填写入，损坏字段不当空集', async () => {
+      const { request, store, published } = await prepare();
+      const append = api.appendZeroLayerChronicle;
+      expect(await append({ ...request, expectedRevision: 0 })).toMatchObject({ error: { code: 'revision-conflict' } });
+      expect(await append({ ...request, row: { ...request.row, recallTags: '无' } })).toMatchObject({ error: { code: 'invalid-chronicle' } });
+      expect(await append({ ...request, row: { ...request.row, indexCode: 'AM0001' } })).toMatchObject({ error: { code: 'index-conflict' } });
+      expect(await append(request)).toMatchObject({ ok: true });
+      expect(await append({ ...request, row: { ...request.row, summary: '不同内容' } })).toMatchObject({ error: { code: 'batch-conflict' } });
+      const broken = (await store.read())!;
+      broken.branches[0].programChronicles![0].anchorTurnId = 'unreachable';
+      expect(() => validateZeroLayerEnvelope_ACU(broken)).toThrow(/程序纪要/);
+      published.turns[0].tableBackfillStatus = 'pending';
+      mockState.chat[0][ZERO_LAYER_CARRIER_FIELD_ACU] = published;
+      mockState.serverChat = structuredClone(mockState.chat);
+      expect(await append(request)).toMatchObject({ error: { code: 'effects-pending' } });
+    });
+    it('保存未开始与结果未知均不报成功，未知状态下不允许重试写入', async () => {
+      const { request, store, published } = await prepare();
+      mockState.saveError = new HostChatSaveNotStartedError_ACU('未开始');
+      expect(await api.appendZeroLayerChronicle(request)).toMatchObject({ error: { code: 'persist-failed' } });
+      expect((await store.read())!.revision).toBe(published.revision);
+      mockState.saveError = new Error('断线');
+      expect(await api.appendZeroLayerChronicle(request)).toMatchObject({ error: { code: 'persist-unknown' } });
+      mockState.saveError = null;
+      expect(await api.appendZeroLayerChronicle(request)).toMatchObject({ error: { code: 'persist-unknown' } });
+    });
+  });
+
+  it('keeps the material snapshot valid after actual publication and anchored backfill', async () => {
+    const { envelope, settledResult } = await buildSinglePendingEnvelope('published-material');
+    envelope.branches[0].headTurnId = null;
+    envelope.turns[0].phase = 'effects-durable';
+    mockState.serverChat = structuredClone(mockState.chat);
+    const store = new ZeroLayerStore_ACU();
+    const published = await store.commit({ type: 'transition-turn', phase: 'published',
+      turnId: 't1', attemptId: 'att-1' }, envelope.revision);
+    const snapshot = published.turns[0].publishedMaterials!;
+    expect(snapshot.table).not.toEqual(settledResult);
+    const result = await store.commitAnchoredTableBackfill(published.sessionId, published.activeBranchId, {
+      turnId: 't1', attemptId: 'att-1', floorId: 'f-a1', result: settledResult, status: 'settled',
+    });
+    expect(result.applied).toBe(true);
+    const saved = await store.read();
+    expect(saved!.turns[0].publishedMaterials).toMatchObject({
+      table: settledResult, continuation: snapshot.continuation, simulation: snapshot.simulation,
+      sourceRevision: snapshot.sourceRevision,
+    });
+  });
 
   it('enables a reconciled bridge after chat[0] receives database scoped config', async () => {
     const { envelope } = await buildSinglePendingEnvelope('enable-after-scoped-config');

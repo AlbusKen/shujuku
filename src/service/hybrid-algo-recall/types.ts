@@ -296,6 +296,7 @@ export interface HybridAlgoRecallResult_ACU {
 }
 
 export interface RunHybridAlgoRecallInput_ACU {
+  entities?: readonly string[];
   tableData: TableDataObject_ACU | Record<string, any> | null | undefined;
   currentInput: string;
   recentTurns?: HybridAlgoQueryTurn_ACU[];

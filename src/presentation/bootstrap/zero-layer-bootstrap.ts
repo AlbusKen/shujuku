@@ -29,6 +29,11 @@ import { assertZeroLayerFeatureEnabled_ACU, isZeroLayerFeatureEnabled_ACU } from
 import { installZeroLayerRetirement_ACU } from './zero-layer-retirement';
 import { subscribeChatRuntimeReloaded_ACU } from '../../shared/chat-runtime-reload-signal';
 import { runExclusiveWithFillModeReconcile_ACU } from '../../service/fill-mode/fill-mode-reconcile';
+import { setCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-switch';
+import { resolveCurrentChatFillMode_ACU } from '../../service/fill-mode/fill-mode-chat-record';
+import { inspectHybridAlgoRecallTagHealth_ACU } from '../../service/fill-mode/recall-tag-health';
+import { isHybridAlgoModeActive_ACU } from '../../service/hybrid-algo-recall/hybrid-algo-mode-state';
+import { currentJsonTableData_ACU } from '../../service/runtime/state-manager';
 
 let runtime_ACU: ZeroLayerRuntime_ACU | null = null;
 let releaseOrdinaryGate_ACU: (() => void) | null = null;
@@ -38,6 +43,7 @@ let lifecycleEpoch_ACU = 0;
 let autoActivatingEpoch_ACU = -1;
 let autoActivateRetryTimer_ACU: ReturnType<typeof setTimeout> | null = null;
 let autoInitializedCarrier_ACU: object | null = null;
+let rejectedFillModeCarrier_ACU: object | null = null;
 let autoActivateRetryCount_ACU = 0;
 let autoRecoveringEpoch_ACU = -1;
 let inFlightAutoRecover_ACU: { epoch: number; promise: Promise<any> } | null = null;
@@ -161,6 +167,7 @@ function isZeroLayerRequiredCard_ACU(card: Record<string, any> | null): boolean 
 function readZeroLayerBootstrapPayload_ACU(card: Record<string, any> | null): {
   tableTemplate?: Record<string, any>;
   plotPreset?: Record<string, any>;
+  fillMode?: 'hybrid_algo';
 } | null {
   const raw = card?.data?.extensions?.acu_zero_layer_bootstrap ?? card?.extensions?.acu_zero_layer_bootstrap;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -207,13 +214,17 @@ async function autoActivateZeroLayerIfCardRequires_ACU(): Promise<void> {
     const card = readActiveCharacterCard_ACU();
     if (!isZeroLayerRequiredCard_ACU(card)) return;
     const context = captureZeroLayerCarrier_ACU();
+    const boot = readZeroLayerBootstrapPayload_ACU(card);
+    if (boot?.fillMode === 'hybrid_algo' && rejectedFillModeCarrier_ACU === context.carrier) return;
     // 仅对刚建立的新聊天（1 条物理开场楼）自动启用，避免误改存量多楼普通聊天
     if (context.chat.length !== 1) return;
     if (hasZeroLayerCarrierField_ACU()) {
       if (!isIncompleteInitialZeroLayerAutoActivation_ACU(readZeroLayerCarrier_ACU(context))) return;
     } else if (autoInitializedCarrier_ACU !== context.carrier) {
-      const boot = readZeroLayerBootstrapPayload_ACU(card);
       const acuApi = (getHostWindow() as Record<string, any>)?.AutoCardUpdaterAPI;
+      if (boot?.fillMode === 'hybrid_algo' && boot.tableTemplate && typeof acuApi?.initGameSession !== 'function') {
+        throw new ZeroLayerError_ACU('chat-unavailable', '混合模式初始化尚未就绪：缺少 initGameSession。');
+      }
       if (boot && acuApi && typeof acuApi.initGameSession === 'function') {
         const initOptions: Record<string, any> = {
           injectTemplate: Boolean(boot.tableTemplate),
@@ -245,6 +256,29 @@ async function autoActivateZeroLayerIfCardRequires_ACU(): Promise<void> {
     const activated = await runExclusiveWithFillModeReconcile_ACU(context.scope.chatId, async () => {
       if (epoch !== lifecycleEpoch_ACU) return;
       assertZeroLayerCarrier_ACU(context);
+      if (boot?.fillMode === 'hybrid_algo') {
+        // 开局声明不代表用户已同意付费补标签或覆盖现有模板。
+        if (!currentJsonTableData_ACU) {
+          throw new ZeroLayerError_ACU('chat-unavailable', '混合模式初始化等待聊天表格加载。');
+        }
+        const result = await setCurrentChatFillMode_ACU('hybrid_algo');
+        if (epoch !== lifecycleEpoch_ACU) return;
+        assertZeroLayerCarrier_ACU(context);
+        if (result.ok === false) {
+          if (result.reason === 'no_active_chat') {
+            throw new ZeroLayerError_ACU('chat-unavailable', '混合模式初始化等待聊天就绪。');
+          }
+          rejectedFillModeCarrier_ACU = context.carrier;
+          throw new Error(`混合模式切换失败（${result.reason}）：${result.error || '请检查填表模式与初始纪要标签。'}`);
+        }
+        // 模板注入前可能已启用混合模式，此时切换会短路，必须核实新的实际表底。
+        const health = inspectHybridAlgoRecallTagHealth_ACU(currentJsonTableData_ACU);
+        if (resolveCurrentChatFillMode_ACU().mode !== 'hybrid_algo' || !isHybridAlgoModeActive_ACU()
+          || !health.available || !health.hasRecallTagColumn || health.missingCount > 0) {
+          rejectedFillModeCarrier_ACU = context.carrier;
+          throw new Error('混合模式复核失败：请检查聊天模式、纪要表及召回标签列和初始行标签。');
+        }
+      }
       const activate = () => setZeroLayerEnabledForPage_ACU(true, undefined, isIncompleteInitialZeroLayerAutoActivation_ACU);
       try {
         return await activate();
@@ -390,6 +424,7 @@ export function installZeroLayerBootstrap_ACU(): void {
     clearAutoActivateRetry_ACU();
     autoActivateRetryCount_ACU = 0;
     autoInitializedCarrier_ACU = null;
+    rejectedFillModeCarrier_ACU = null;
     inputGate_ACU?.cancel();
     invalidateZeroLayerView_ACU();
     zeroLayerHistoryReader_ACU.invalidate();

@@ -11,12 +11,15 @@ import type { ZeroLayerPromptInputTransform_ACU } from '../../../service/zero-la
 import type { ZeroLayerConcurrentSubmitOptions_ACU } from '../../../service/zero-layer/runtime';
 import type { ZeroLayerExitSelection_ACU } from '../../../service/zero-layer/exit-model';
 import { zeroLayerHistoryReader_ACU } from '../../../service/zero-layer/history-read';
+import { recallZeroLayerChronicles_ACU, appendZeroLayerChronicle_ACU } from '../../../service/zero-layer/chronicle-api';
 import type { ZeroLayerHistoryApi_ACU } from '../../../service/zero-layer/history-model';
 
 /** 显式操作入口；调用者必须提供已读取的原 FloorRef 与 revision。 */
 export function createZeroLayerExitApi_ACU() {
   return {
     zeroLayer: createZeroLayerHistoryApi_ACU(),
+    recallZeroLayerChronicles: recallZeroLayerChronicles_ACU,
+    appendZeroLayerChronicle: appendZeroLayerChronicle_ACU,
     setZeroLayerEnabled: (enabled: boolean, apiPresetName?: string) =>
       setZeroLayerEnabledForPage_ACU(enabled, apiPresetName),
     exitZeroLayerToOrdinary: (selection: ZeroLayerExitSelection_ACU) => exitZeroLayerForPage_ACU(selection),

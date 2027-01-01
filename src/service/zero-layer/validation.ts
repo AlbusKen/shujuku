@@ -13,6 +13,7 @@ import { validateZeroLayerSimulationState_ACU, validateZeroLayerSimulationRefs_A
 import { validateZeroLayerCheckpointState_ACU } from './checkpoint-validation';
 import { validateZeroLayerBridgeState_ACU } from './bridge-validation';
 import { capturePublishedMaterials_ACU, validatePublishedMaterials_ACU } from './branch-materials';
+import { validateProgramChronicles_ACU } from './program-chronicles';
 import { checkpointPath_ACU, checkpointTurnRef_ACU } from './checkpoint-payload';
 import { validateBranchPath_ACU } from './branch-path';
 import { validateZeroLayerWorkingFrame_ACU, validateZeroLayerWorkingFrameScope_ACU } from './continuation-working-frame';
@@ -134,6 +135,14 @@ export function validateZeroLayerDbAssist_ACU(raw: unknown): asserts raw is Zero
   if (raw.hybridRecall !== undefined) {
     requireZeroLayerValue_ACU(typeof raw.hybridRecall === 'boolean', '回合 dbAssist.hybridRecall 必须为布尔值。');
   }
+  if (raw.hybridRecallCount !== undefined) {
+    requireZeroLayerValue_ACU(isHybridRecallCount_ACU(raw.hybridRecallCount),
+      '回合 dbAssist.hybridRecallCount 必须为 1–200 的整数。');
+  }
+}
+
+export function isHybridRecallCount_ACU(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 200;
 }
 
 /** 确认标记必须与同一载体内的真实正文结算一致，不能只凭逻辑序号认领。 */
@@ -332,6 +341,9 @@ export function validateZeroLayerEnvelope_ACU(raw: unknown): ZeroLayerEnvelope_A
     validateZeroLayerWorkingFrameScope_ACU(raw as unknown as ZeroLayerEnvelope_ACU, branch);
     const path = checkpointPath_ACU(raw as unknown as ZeroLayerEnvelope_ACU, branch.branchId);
     const reachable = new Set(path.map(turn => turn.turnId));
+    if (Object.prototype.hasOwnProperty.call(branch, 'programChronicles')) {
+      validateProgramChronicles_ACU(branch.programChronicles!, reachable);
+    }
     if (branch.continuation) {
       for (const ref of branch.continuation.confirmed) {
         const turn = turns.get(ref.turnId);

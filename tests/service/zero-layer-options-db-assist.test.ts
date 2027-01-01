@@ -333,6 +333,27 @@ describe('zero-layer options propagation & dbAssist switches (Step 1)', () => {
     mocks.forwardHostRequest.mockResolvedValue('并发生成的正文回复');
   });
 
+  it('overrides only the current recall plan, including prepared recovery and concurrent capture', async () => {
+    const session = new ZeroLayerSession_ACU(new ZeroLayerStore_ACU());
+    const prepared = await session.prepare('巡逻', ['table'], undefined, { dbAssist: { hybridRecallCount: 30 } });
+    session.invalidate();
+    await session.recoverPrepared(prepared.logicalRef.turnId, prepared.logicalRef.attemptId);
+    session.invalidate();
+    await session.beginConcurrentCapture('预览', { dbAssist: { hybridRecallCount: 200 } });
+    session.invalidate();
+    await session.beginConcurrentCapture('默认');
+    expect(mocks.buildHybridRecall.mock.calls.map(([input]) => input.plan.resultCount)).toEqual([30, 30, 200, 5]);
+    session.invalidate();
+  });
+
+  it.each([0, -1, 201, 1.5, NaN, '30'])('rejects invalid hybridRecallCount %s', async count => {
+    const session = new ZeroLayerSession_ACU(new ZeroLayerStore_ACU());
+    const options = { dbAssist: { hybridRecallCount: count as number } };
+    await expect(session.beginConcurrentCapture('预览', options)).rejects.toThrow(/hybridRecallCount/);
+    await expect(session.prepare('巡逻', ['table'], undefined, options)).rejects.toThrow(/hybridRecallCount/);
+    expect(mocks.buildHybridRecall).not.toHaveBeenCalled();
+  });
+
   it('keeps default behavior unchanged when dbAssist is omitted (serial plot + hybridRecall, concurrent hybridRecall + empty plotCandidate)', async () => {
     const store = new ZeroLayerStore_ACU();
     const session = new ZeroLayerSession_ACU(store);
@@ -448,7 +469,7 @@ describe('zero-layer options propagation & dbAssist switches (Step 1)', () => {
 
     // Serial path
     const prepared = await session.prepare('清点库存', ['table'], undefined, {
-      dbAssist: { plot: false, hybridRecall: false },
+      dbAssist: { plot: false, hybridRecall: false, hybridRecallCount: 30 },
     });
     expect(mocks.preparePlot).not.toHaveBeenCalled();
     expect(mocks.resolveFillMode).not.toHaveBeenCalled();

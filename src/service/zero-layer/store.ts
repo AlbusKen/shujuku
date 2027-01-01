@@ -13,7 +13,10 @@ import { getPublishedZeroLayerPath_ACU } from './timeline';
 import type { ContinuationLogicalRef_ACU } from '../continuation/model';
 import { getTableDataFingerprint_ACU } from '../table/table-data-upgrade-audit';
 import { runChatWriteExclusiveWithTableWrites_ACU } from '../table/table-write-transaction';
-import { applyZeroLayerCommand_ACU, mergeZeroLayerEffectReceipt_ACU, type ZeroLayerCommand_ACU } from './store-command';
+import { applyAppendChronicle_ACU, applyZeroLayerCommand_ACU, mergeZeroLayerEffectReceipt_ACU,
+  type AppendChronicleCommand_ACU, type ZeroLayerCommand_ACU } from './store-command';
+import { publishedMaterialFingerprint_ACU } from './branch-materials';
+import { protectProgramChronicles_ACU, programChroniclesThrough_ACU } from './program-chronicles';
 import { assertBridgeSource_ACU } from './bridge-source';
 import { assertBridgeConfig_ACU } from './bridge-config';
 import type { ZeroLayerExitSelection_ACU, ZeroLayerExitAssignment_ACU } from './exit-model';
@@ -76,7 +79,9 @@ export class ZeroLayerStore_ACU {
     });
   }
 
-  commit(command: ZeroLayerCommand_ACU, expectedRevision: number | null): Promise<ZeroLayerEnvelope_ACU> {
+  commit(command: AppendChronicleCommand_ACU, expectedRevision: number): Promise<{ revision: number; duplicate: boolean }>;
+  commit(command: ZeroLayerCommand_ACU, expectedRevision: number | null): Promise<ZeroLayerEnvelope_ACU>;
+  commit(command: ZeroLayerCommand_ACU | AppendChronicleCommand_ACU, expectedRevision: number | null) {
     const context = captureZeroLayerCarrier_ACU();
     const snapshot = structuredClone(command);
     return this.enqueue(context, async () => {
@@ -86,6 +91,13 @@ export class ZeroLayerStore_ACU {
       const current = readZeroLayerCarrier_ACU(context);
       if (current?.exitManifest) {
         throw new ZeroLayerError_ACU('mode-disabled', '退出 journal 已冻结零层历史，请使用显式退出恢复，不能重启或改写归档。');
+      }
+      if (snapshot.type === 'append-chronicle') {
+        this.assertCanOperate();
+        await this.verifySource(context, current);
+        const { candidate, duplicate } = applyAppendChronicle_ACU(current, snapshot, expectedRevision, context);
+        const confirmed = await this.persist(context, current, candidate);
+        return { revision: confirmed.revision, duplicate };
       }
       if ((current?.revision ?? null) !== expectedRevision) {
         throw new ZeroLayerError_ACU('revision-conflict', '零层 revision 已变化，请重新读取。');
@@ -288,12 +300,21 @@ export class ZeroLayerStore_ACU {
 
       validateZeroLayerTableResult_ACU(frozen.result, anchorTurn.assistantFloor.floorId);
       const nextAnchorTable = structuredClone(frozen.result);
+      const records = candidate.branches.find(branch => branch.branchId === branchId)?.programChronicles;
+      if (records) nextAnchorTable.tableData = protectProgramChronicles_ACU(nextAnchorTable.tableData,
+        programChroniclesThrough_ACU(records, path.slice(0, anchorIdx + 1)));
       anchorTurn.assistantFloor.data.table = nextAnchorTable;
       anchorTurn.tableBackfillStatus = frozen.status;
       anchorTurn.tableCandidate = undefined;
       anchorTurn.updatedAt = Math.max(Date.now(), anchorTurn.updatedAt);
 
       const updateTableReceipt = (targetTurn: typeof anchorTurn, tableRes: ZeroLayerTableResult_ACU) => {
+        // 仅在授权回填占位表时更新发布快照中的表格，不从当前分支重建历史资料。
+        const snapshot = targetTurn.publishedMaterials;
+        if (snapshot) {
+          snapshot.table = structuredClone(tableRes);
+          snapshot.fingerprint = publishedMaterialFingerprint_ACU(snapshot);
+        }
         const fp = getTableDataFingerprint_ACU(tableRes);
         const receipt = targetTurn.effectReceipts.find(item => item.kind === 'table');
         if (receipt) {
@@ -323,11 +344,13 @@ export class ZeroLayerStore_ACU {
           completedAiFloorBySheetKey: structuredClone(nextAnchorTable.completedAiFloorBySheetKey),
           filledSheetKeys: [],
         };
+        if (records) propagatedResult.tableData = protectProgramChronicles_ACU(propagatedResult.tableData,
+          programChroniclesThrough_ACU(records, path.slice(0, i + 1)));
         validateZeroLayerTableResult_ACU(propagatedResult, laterTurn.assistantFloor.floorId);
         laterTurn.assistantFloor.data.table = propagatedResult;
         updateTableReceipt(laterTurn, propagatedResult);
         if (laterTurn.tableInput) {
-          laterTurn.tableInput.tableData = structuredClone(nextAnchorTable.tableData);
+          laterTurn.tableInput.tableData = structuredClone(propagatedResult.tableData);
           laterTurn.tableInput.completedAiFloorBySheetKey = structuredClone(nextAnchorTable.completedAiFloorBySheetKey);
         }
         laterTurn.updatedAt = Math.max(Date.now(), laterTurn.updatedAt);
@@ -339,7 +362,7 @@ export class ZeroLayerStore_ACU {
         if (activeTurn.branchId !== branchId) continue;
         if (['published', 'failed', 'cancelled'].includes(activeTurn.phase)) continue;
         if (activeTurn.tableInput) {
-          activeTurn.tableInput.tableData = structuredClone(nextAnchorTable.tableData);
+          activeTurn.tableInput.tableData = structuredClone(protectProgramChronicles_ACU(nextAnchorTable.tableData, records));
           activeTurn.tableInput.completedAiFloorBySheetKey = structuredClone(nextAnchorTable.completedAiFloorBySheetKey);
         }
       }
